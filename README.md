@@ -109,6 +109,12 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 | `get_user_info` | List of usernames | List of dictionaries of account information |
 | `get_user_contributions` | Username | DataFrame of contributions between two dates |
 
+### Logs
+
+| Function | Input | Returns |
+| --- | --- | --- |
+| `get_log_events` | Page title, username, or both | DataFrame of events, such as protections and blocks |
+
 ### Helpers
 
 | Function | Input | Returns |
@@ -263,6 +269,17 @@ contribs = wf.get_user_contributions(
     stop="2024-01-01",
 )
 print(contribs[["title", "timestamp", "sizediff"]].head())
+```
+
+### Log events
+
+```python
+protections = wf.get_log_events(title="Ada Lovelace", event_type="protect")
+print(protections[["timestamp", "user", "action", "comment"]])
+
+# Blocks of a user, rather than by a user
+blocks = wf.get_log_events(title="User:Example", event_type="block")
+print(blocks[["timestamp", "user", "action"]])
 ```
 
 ## License
