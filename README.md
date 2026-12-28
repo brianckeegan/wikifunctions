@@ -26,6 +26,7 @@ Set these environment variables before importing the library:
 | --- | --- | --- |
 | `WIKIFUNCTIONS_USER_AGENT` | `wikifunctions/0.1 (https://github.com/brianckeegan/wikifunctions)` | `User-Agent` header sent with every request |
 | `WIKIFUNCTIONS_TIMEOUT_SECONDS` | `30` | Seconds to wait for a response |
+| `WIKIFUNCTIONS_MAX_RETRIES` | `5` | Times to retry a rate-limited request |
 
 Wikimedia's [User-Agent policy](https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy) asks you to identify your tool and provide a way to contact you:
 
@@ -106,7 +107,7 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 - **Dates:** Dates are in UTC. For revisions and contributions, a date without a time means midnight, so use `stop="2025-01-01"` to include all of 2024. For pageviews, the `stop` date is included.
 - **Links and text:** `get_page_outlinks`, `get_page_content`, and their revision equivalents skip end-of-article sections like "See also" and "References". Outlinks also skip tables such as infoboxes. These filters use English section and namespace names, so they are less effective on other language editions.
 - **Categories:** `Category:` is added to category titles when missing and works on every language edition. If your title already has a localized prefix like `Catégorie:`, use `prepend=False`.
-- **Errors:** Failed requests raise `requests.HTTPError`, including a 429 status when you make requests too quickly. Errors reported by the MediaWiki API, such as parsing a page that does not exist, raise `RuntimeError`.
+- **Errors:** Requests that are rate limited (429) or made while the service is unavailable (503) are retried after the wait the server asks for, up to 60 seconds each time. Other failed requests, and those that run out of retries, raise `requests.HTTPError`. Errors reported by the MediaWiki API, such as parsing a page that does not exist, raise `RuntimeError`.
 
 ## Examples
 

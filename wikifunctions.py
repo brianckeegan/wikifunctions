@@ -6,10 +6,12 @@ categories, users, and pageviews. They default to the English Wikipedia; use the
 
 Notes
 -----
-Two environment variables are read when the module is imported:
+Three environment variables are read when the module is imported:
 
 - `WIKIFUNCTIONS_USER_AGENT` overrides the default `User-Agent` header.
 - `WIKIFUNCTIONS_TIMEOUT_SECONDS` overrides the default 30 second timeout.
+- `WIKIFUNCTIONS_MAX_RETRIES` overrides the default of 5 retries for requests
+  that are rate limited or made while the service is unavailable.
 
 Every function that makes a request can raise `requests.RequestException` when
 the request fails, and `RuntimeError` when the MediaWiki API reports an error.
@@ -17,6 +19,7 @@ the request fails, and `RuntimeError` when the MediaWiki API reports an error.
 
 import os
 import re
+import time
 from urllib.parse import quote
 
 import pandas as pd
@@ -28,6 +31,10 @@ DEFAULT_USER_AGENT = os.environ.get(
     "wikifunctions/0.1 (https://github.com/brianckeegan/wikifunctions)",
 )
 DEFAULT_REQUEST_TIMEOUT = float(os.environ.get("WIKIFUNCTIONS_TIMEOUT_SECONDS", "30"))
+DEFAULT_MAX_RETRIES = int(os.environ.get("WIKIFUNCTIONS_MAX_RETRIES", "5"))
+
+# The longest time to wait before retrying a request, in seconds
+MAX_RETRY_WAIT = 60
 
 # The `id` attributes of end-of-article sections ignored when parsing HTML
 END_SECTIONS = ("See_also", "Notes", "References", "Bibliography", "External_links")
@@ -51,7 +58,10 @@ def _get_json(*args, **kwargs):
     """Execute an HTTP GET request and return the parsed JSON.
 
     Adds a default `User-Agent` and timeout while preserving any
-    caller-provided headers.
+    caller-provided headers. Requests with a 429 or 503 status are retried up to
+    `DEFAULT_MAX_RETRIES` times, after the wait given by the `Retry-After` header
+    or an exponentially increasing one. Waits longer than `MAX_RETRY_WAIT` are
+    not attempted.
 
     Parameters
     ----------
@@ -76,7 +86,15 @@ def _get_json(*args, **kwargs):
     headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
     kwargs.setdefault("timeout", DEFAULT_REQUEST_TIMEOUT)
 
-    response = requests.get(*args, headers=headers, **kwargs)
+    for attempt in range(DEFAULT_MAX_RETRIES + 1):
+        response = requests.get(*args, headers=headers, **kwargs)
+        if response.status_code not in (429, 503) or attempt == DEFAULT_MAX_RETRIES:
+            break
+        retry_after = response.headers.get("Retry-After", "")
+        wait = int(retry_after) if retry_after.isdigit() else 2**attempt
+        if wait > MAX_RETRY_WAIT:
+            break
+        time.sleep(max(wait, 1))
     response.raise_for_status()
     json_response = response.json()
 
