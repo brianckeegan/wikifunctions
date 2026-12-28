@@ -731,6 +731,98 @@ def get_revision_outlinks(revid, endpoint="en.wikipedia.org/w/api.php"):
     return parse_to_links(get_revision_raw_content(revid, endpoint), is_json=False)
 
 
+def get_page_all_links(
+    page_title, endpoint="en.wikipedia.org/w/api.php", namespace=0, redirects=1
+):
+    """Get every internal link recorded for the current version of a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    namespace : int or str, default 0
+        Namespace of the linked pages to include.
+    redirects : bool or int, default 1
+        Whether to resolve `page_title` if it is a redirect.
+
+    Returns
+    -------
+    list of str
+        Unique titles of linked pages, including pages that do not exist.
+
+    See Also
+    --------
+    get_page_outlinks : Get only the links in the text of an article.
+
+    Notes
+    -----
+    Links in tables, end-of-article sections, and templates such as navigation
+    boxes are included. This does not rely on English section names, so it works
+    equally well on every language edition.
+    """
+    links = []
+    for json_response in _query(
+        endpoint,
+        redirects=redirects,
+        titles=page_title,
+        prop="links",
+        plnamespace=namespace,
+        pllimit=500,
+    ):
+        for page in json_response.get("query", {}).get("pages", []):
+            links += [link["title"] for link in page.get("links", [])]
+    return links
+
+
+def get_page_backlinks(
+    page_title, endpoint="en.wikipedia.org/w/api.php", namespace=0, redirects=1
+):
+    """Get the pages that link to a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    namespace : int or str, default 0
+        Namespace of the linking pages to include.
+    redirects : bool or int, default 1
+        Whether to resolve `page_title` if it is a redirect.
+
+    Returns
+    -------
+    list of str
+        Titles of pages that link to the page. Redirects are omitted.
+
+    See Also
+    --------
+    get_redirects_linking_here : Get the redirects that point to a page.
+
+    Notes
+    -----
+    Links added by templates are included, and links made through a redirect are
+    not. Widely linked pages can have hundreds of thousands of backlinks, which
+    take one request for every 500.
+    """
+    links = []
+    for json_response in _query(
+        endpoint,
+        redirects=redirects,
+        titles=page_title,
+        prop="linkshere",
+        lhprop="title",
+        lhnamespace=namespace,
+        lhshow="!redirect",
+        lhlimit=500,
+    ):
+        for page in json_response.get("query", {}).get("pages", []):
+            links += [link["title"] for link in page.get("linkshere", [])]
+    return links
+
+
 def get_page_externallinks(
     page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
 ):
