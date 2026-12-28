@@ -1,1130 +1,1136 @@
-import pandas as pd
-from datetime import datetime
-from bs4 import BeautifulSoup
-from urllib.parse import unquote, quote
-from copy import deepcopy
+"""Functions for retrieving and parsing data from MediaWiki APIs.
+
+The functions cover revision histories, page content, links, redirects,
+categories, users, and pageviews. They default to the English Wikipedia; use the
+`endpoint` parameter to query another MediaWiki project.
+
+Notes
+-----
+Two environment variables are read when the module is imported:
+
+- `WIKIFUNCTIONS_USER_AGENT` overrides the default `User-Agent` header.
+- `WIKIFUNCTIONS_TIMEOUT_SECONDS` overrides the default 30 second timeout.
+
+Every function that makes a request can raise `requests.RequestException` when
+the request fails, and `RuntimeError` when the MediaWiki API reports an error.
+"""
+
 import os
-import requests, re
+import re
+from urllib.parse import quote
+
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
 
 DEFAULT_USER_AGENT = os.environ.get(
     "WIKIFUNCTIONS_USER_AGENT",
-    "wikifunctions/0.1 (https://github.com/briankeegan/wikifunctions)",
+    "wikifunctions/0.1 (https://github.com/brianckeegan/wikifunctions)",
 )
 DEFAULT_REQUEST_TIMEOUT = float(os.environ.get("WIKIFUNCTIONS_TIMEOUT_SECONDS", "30"))
 
+# The `id` attributes of end-of-article sections ignored when parsing HTML
+END_SECTIONS = ("See_also", "Notes", "References", "Bibliography", "External_links")
+
+# Titles of links ignored when parsing HTML
+IGNORED_TITLE_PREFIXES = (
+    "Special:",
+    "Wikipedia:",
+    "Help:",
+    "Template:",
+    "Category:",
+    "Portal:",
+    "File:",
+    "International Standard",
+    "Digital object identifier",
+)
+IGNORED_TITLE_SUFFIXES = ("(identifier)", "(page does not exist)")
+
 
 def _get_json(*args, **kwargs):
-    """Execute an HTTP GET request and return parsed JSON.
+    """Execute an HTTP GET request and return the parsed JSON.
 
-    Adds a default `User-Agent` and timeout, preserves any caller-provided
-    headers, and raises a descriptive error when the MediaWiki API returns an
-    explicit `"error"` payload.
+    Adds a default `User-Agent` and timeout while preserving any
+    caller-provided headers.
 
-    Args:
-        *args: Positional arguments forwarded to `requests.get`.
-        **kwargs: Keyword arguments forwarded to `requests.get`.
+    Parameters
+    ----------
+    *args
+        Positional arguments forwarded to `requests.get`.
+    **kwargs
+        Keyword arguments forwarded to `requests.get`.
 
-    Returns:
-        object: Parsed JSON response body.
+    Returns
+    -------
+    dict or list
+        Parsed JSON response body.
 
-    Raises:
-        requests.HTTPError: If the HTTP response has a non-2xx status.
-        RuntimeError: If the JSON response contains a MediaWiki `"error"` key.
+    Raises
+    ------
+    requests.HTTPError
+        If the HTTP response has an error status.
+    RuntimeError
+        If the JSON response contains a MediaWiki `"error"` key.
     """
-    headers = kwargs.pop("headers", None)
-    request_headers = dict(headers) if headers else {}
-    request_headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
-    kwargs["headers"] = request_headers
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
     kwargs.setdefault("timeout", DEFAULT_REQUEST_TIMEOUT)
-    response = requests.get(*args, **kwargs)
+
+    response = requests.get(*args, headers=headers, **kwargs)
     response.raise_for_status()
     json_response = response.json()
+
     if isinstance(json_response, dict) and "error" in json_response:
         api_error = json_response["error"]
-        raise RuntimeError(
-            "MediaWiki API error ({0}): {1}".format(
-                api_error.get("code", "unknown"),
-                api_error.get("info", "No error detail was provided."),
-            )
-        )
+        code = api_error.get("code", "unknown")
+        info = api_error.get("info", "No error detail was provided.")
+        raise RuntimeError(f"MediaWiki API error ({code}): {info}")
+
     return json_response
 
 
-def _extract_section_id(section):
-    """Return the section id from an `h2` tag, if present.
+def _query(endpoint, redirects=False, **params):
+    """Make an `action=query` request and yield every page of results.
 
-    Args:
-        section (bs4.element.Tag): Heading tag to inspect.
+    Parameters
+    ----------
+    endpoint : str
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default False
+        Whether to resolve redirects.
+    **params
+        Additional API parameters.
 
-    Returns:
-        str | None: Heading id from the tag itself or a nested `<span id=...>`.
+    Yields
+    ------
+    dict
+        Parsed JSON response for each page of results.
     """
-    if section.has_attr("id"):
-        return section.get("id")
-    span = section.find("span", id=True)
-    if span is not None:
-        return span.get("id")
-    return None
+    params.update(action="query", format="json", formatversion=2)
+    # MediaWiki treats a flag as true whenever it is present, even as "0"
+    if redirects:
+        params["redirects"] = 1
+
+    # An empty `continue` requests the current continuation format on old wikis
+    continuation = {"continue": ""}
+    while continuation:
+        json_response = _get_json(
+            f"https://{endpoint}", params={**params, **continuation}
+        )
+        yield json_response
+        continuation = json_response.get("continue")
+
+
+def _query_titles(page_list, endpoint):
+    """Resolve page titles in batches of 50, the API limit for most users.
+
+    Parameters
+    ----------
+    page_list : list of str
+        Page titles to resolve.
+    endpoint : str
+        MediaWiki `api.php` endpoint host/path.
+
+    Yields
+    ------
+    dict
+        The `query` object of each response, which can contain `pages`,
+        `normalized`, and `redirects` lists.
+    """
+    for chunk in chunks(page_list, 50):
+        for json_response in _query(
+            endpoint, redirects=True, prop="info", titles="|".join(chunk)
+        ):
+            yield json_response.get("query", {})
+
+
+def _parse(endpoint, prop, redirects=False, **params):
+    """Make an `action=parse` request and return one property of the result.
+
+    Parameters
+    ----------
+    endpoint : str
+        MediaWiki `api.php` endpoint host/path.
+    prop : str
+        Property to retrieve, for example `text` or `externallinks`.
+    redirects : bool or int, default False
+        Whether to resolve redirects.
+    **params
+        Additional API parameters, for example `page` or `oldid`.
+
+    Returns
+    -------
+    str or list
+        Value of the requested property.
+    """
+    params.update(
+        action="parse",
+        prop=prop,
+        disableeditsection=1,
+        disabletoc=1,
+        format="json",
+        formatversion=2,
+    )
+    # MediaWiki treats a flag as true whenever it is present, even as "0"
+    if redirects:
+        params["redirects"] = 1
+
+    return _get_json(f"https://{endpoint}", params=params)["parse"][prop]
+
+
+def _format_date(date, date_format="%Y-%m-%dT%H:%M:%SZ"):
+    """Format a date as a UTC string.
+
+    Parameters
+    ----------
+    date : str or datetime-like
+        Date to format. Values without a time zone are interpreted as UTC, and
+        `"today"` is the current time.
+    date_format : str, default "%Y-%m-%dT%H:%M:%SZ"
+        Format passed to `strftime`.
+
+    Returns
+    -------
+    str
+        Formatted date.
+    """
+    return pd.to_datetime(date, utc=True).strftime(date_format)
+
+
+def _add_common_fields(df):
+    """Convert user IDs and timestamps and add a date column, in place.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Revisions or contributions returned by the API.
+    """
+    if "userid" in df.columns:
+        # User IDs are missing when a username has been hidden
+        df["userid"] = df["userid"].fillna(0).astype(int).astype(str)
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        df["date"] = df["timestamp"].dt.date
+
+
+def _get_revisions(page_title, endpoint, redirects, **params):
+    """Retrieve a page's revisions as a DataFrame.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int
+        Whether to resolve redirects.
+    **params
+        Additional API parameters, for example `rvstart` and `rvend`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Revisions in chronological order with computed helper fields.
+    """
+    revision_list = []
+    final_title = page_title
+    for json_response in _query(
+        endpoint,
+        redirects=redirects,
+        titles=page_title,
+        prop="revisions",
+        rvprop="ids|userid|comment|timestamp|user|size|sha1",
+        rvlimit=500,
+        rvdir="newer",
+        **params,
+    ):
+        revision_list += response_to_revisions(json_response)
+        final_title = json_response["query"]["pages"][0].get("title", page_title)
+
+    df = pd.DataFrame(revision_list)
+    df["page"] = final_title
+    _add_common_fields(df)
+    if "timestamp" in df.columns:
+        df["lag"] = df["timestamp"].diff() / pd.Timedelta(1, "s")
+        df["age"] = (df["timestamp"] - df["timestamp"].min()) / pd.Timedelta(1, "D")
+    if "size" in df.columns:
+        df["diff"] = df["size"].diff()
+
+    return df
+
+
+def _remove_end_sections(soup):
+    """Remove end-of-article sections from parsed HTML, in place.
+
+    Parameters
+    ----------
+    soup : bs4.BeautifulSoup
+        Parsed page HTML.
+    """
+    for h2 in soup.find_all("h2"):
+        # Older MediaWiki versions put the id on a <span> inside the heading
+        span = h2.find("span", id=True)
+        section_id = h2.get("id") or (span.get("id") if span else None)
+        if section_id not in END_SECTIONS:
+            continue
+
+        # Newer MediaWiki versions wrap the heading in a <div class="mw-heading">
+        wrapped = "mw-heading" in h2.parent.get("class", [])
+        heading = h2.parent if wrapped else h2
+
+        # Remove everything up to the next section
+        for sibling in heading.find_next_siblings():
+            if sibling.name == "h2" or "mw-heading2" in sibling.get("class", []):
+                break
+            sibling.decompose()
+
+
+def _format_category_title(category_title, prepend=True):
+    """Normalize a category title.
+
+    Parameters
+    ----------
+    category_title : str
+        Category title with or without the `Category:` prefix.
+    prepend : bool, default True
+        Whether to prepend `Category:` when it is missing.
+
+    Returns
+    -------
+    str
+        Category title with spaces instead of underscores.
+    """
+    category_title = category_title.replace("_", " ")
+    if prepend and not category_title.lower().startswith("category:"):
+        category_title = "Category:" + category_title
+    return category_title
 
 
 def response_to_revisions(json_response):
-    """Extract a revisions list from a MediaWiki `query` response.
+    """Extract the revisions of the first page in a MediaWiki `query` response.
 
-    Args:
-        json_response (dict): MediaWiki API response containing `query.pages`.
+    Parameters
+    ----------
+    json_response : dict
+        MediaWiki API response containing `query.pages`.
 
-    Returns:
-        list: Revision dictionaries, or an empty list when no revisions exist.
+    Returns
+    -------
+    list of dict
+        Revisions, or an empty list when the page has none.
 
-    Raises:
-        ValueError: If `query.pages` is not a supported shape.
+    Raises
+    ------
+    ValueError
+        If the response does not contain a list or dictionary of pages.
     """
-    if type(json_response['query']['pages']) == dict:
-        page_id = list(json_response['query']['pages'].keys())[0]
-        return json_response['query']['pages'][page_id]['revisions']
-    elif type(json_response['query']['pages']) == list:
-        if 'revisions' in json_response['query']['pages'][0]:
-            return json_response['query']['pages'][0]['revisions']
-        else:
-            return list()
-    else:
-        raise ValueError("There are no revisions in the JSON")
-        
-def get_all_page_revisions(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return the full revision history for a page.
+    pages = json_response.get("query", {}).get("pages")
+    # Responses are keyed by page ID unless formatversion=2 is used
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    if not isinstance(pages, list):
+        raise ValueError("There are no pages in the JSON response.")
+    return pages[0].get("revisions", []) if pages else []
 
-    Args:
-        page_title (str): Page title on the target wiki.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
 
-    Returns:
-        pandas.DataFrame: Revision metadata in chronological order, with
-        computed helper fields where source columns are available.
+def get_all_page_revisions(
+    page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
+):
+    """Get the full revision history of a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per revision in chronological order. The computed fields are
+        `page` (resolved title), `date`, `lag` (seconds since the previous
+        revision), `age` (days since the first revision), and `diff` (change in
+        bytes from the previous revision). A page without revisions returns an
+        empty DataFrame.
+
+    See Also
+    --------
+    get_page_revisions_from_date : Get revisions between two dates.
     """
-    
-    # A container to store all the revisions
-    revision_list = list()
-    
-    # Set up the query
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['titles'] = page_title
-    query_params['prop'] = 'revisions'
-    query_params['rvprop'] = 'ids|userid|comment|timestamp|user|size|sha1'
-    query_params['rvlimit'] = 500
-    query_params['rvdir'] = 'newer'
-    query_params['format'] = 'json'
-    query_params['redirects'] = redirects
-    query_params['formatversion'] = 2
-    
-    # Make the query
-    json_response = _get_json(url = query_url, params = query_params)
+    return _get_revisions(page_title, endpoint, redirects)
 
-    # Add the temporary list to the parent list
-    revision_list += response_to_revisions(json_response)
 
-    # Loop for the rest of the revisions
-    while True:
+def get_page_revisions_from_date(
+    page_title,
+    endpoint="en.wikipedia.org/w/api.php",
+    redirects=1,
+    start="2001-01-01",
+    stop="today",
+):
+    """Get the revisions of a page between two dates.
 
-        # Newer versions of the API return paginated results this way
-        if 'continue' in json_response:
-            query_continue_params = deepcopy(query_params)
-            query_continue_params['rvcontinue'] = json_response['continue']['rvcontinue']
-            json_response = _get_json(url = query_url, params = query_continue_params)
-            revision_list += response_to_revisions(json_response)
-        
-        # Older versions of the API return paginated results this way
-        elif 'query-continue' in json_response:
-            query_continue_params = deepcopy(query_params)
-            query_continue_params['rvstartid'] = json_response['query-continue']['revisions']['rvstartid']
-            json_response = _get_json(url = query_url, params = query_continue_params)
-            revision_list += response_to_revisions(json_response)
-        
-        # If there are no more revisions, stop
-        else:
-            break
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+    start : str or datetime-like, default "2001-01-01"
+        Inclusive start of the window, in UTC.
+    stop : str or datetime-like, default "today"
+        Inclusive end of the window, in UTC. `"today"` is the current time.
 
-    # Convert to a DataFrame
-    df = pd.DataFrame(revision_list)
+    Returns
+    -------
+    pandas.DataFrame
+        Same fields as `get_all_page_revisions`, except that `lag`, `age`, and
+        `diff` are relative to the revisions inside the window.
 
-    # Add in some helpful fields to the DataFrame
-    final_title = json_response.get('query', {}).get('pages', [{}])[0].get('title', page_title)
-    df['page'] = final_title
-    if 'userid' in df.columns:
-        df['userid'] = df['userid'].fillna(0).apply(lambda x:str(int(x)))
-    if 'timestamp' in df.columns:
-        df['timestamp'] = pd.to_datetime(df['timestamp'])
-        df['date'] = df['timestamp'].apply(lambda x:x.date())
-        df['lag'] = df['timestamp'].diff()/pd.Timedelta(1,'s')
-        df['age'] = (df['timestamp'] - df['timestamp'].min())/pd.Timedelta(1,'d')
-    if 'size' in df.columns:
-        df['diff'] = df['size'].diff()
-    
-    return df
-    
-def get_page_revisions_from_date(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1, start='2001-01-01',stop='today'):
-    """Return page revisions within a date/time interval.
-
-    Args:
-        page_title (str): Page title on the target wiki.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
-        start (str | datetime-like): Inclusive window start.
-        stop (str | datetime-like): Inclusive window end.
-
-    Returns:
-        pandas.DataFrame: Revision metadata in chronological order, with
-        computed helper fields where source columns are available.
+    Notes
+    -----
+    A date without a time means midnight, so `stop="2024-12-31"` excludes
+    revisions made during December 31. Use `stop="2025-01-01"` to include them.
     """
-    
-    # A container to store all the revisions
-    revision_list = list()
-    
-    # Fix dates
-    start = datetime.strftime(pd.to_datetime(start), '%Y-%m-%dT%H:%M:%SZ')
-    stop = datetime.strftime(pd.to_datetime(stop), '%Y-%m-%dT%H:%M:%SZ')
-    
-    # Set up the query
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['titles'] = page_title
-    query_params['prop'] = 'revisions'
-    query_params['rvprop'] = 'ids|userid|comment|timestamp|user|size|sha1'
-    query_params['rvlimit'] = 500
-    query_params['rvdir'] = 'newer'
-    query_params['format'] = 'json'
-    query_params['redirects'] = redirects
-    query_params['rvstart'] = start
-    query_params['rvend'] = stop
-    query_params['formatversion'] = 2
-    
-    # Make the query
-    json_response = _get_json(url = query_url, params = query_params)
+    return _get_revisions(
+        page_title,
+        endpoint,
+        redirects,
+        rvstart=_format_date(start),
+        rvend=_format_date(stop),
+    )
 
-    # Add the temporary list to the parent list
-    revision_list += response_to_revisions(json_response)
 
-    # Loop for the rest of the revisions
-    while True:
-
-        # Newer versions of the API return paginated results this way
-        if 'continue' in json_response:
-            query_continue_params = deepcopy(query_params)
-            query_continue_params['rvcontinue'] = json_response['continue']['rvcontinue']
-            json_response = _get_json(url = query_url, params = query_continue_params)
-            revision_list += response_to_revisions(json_response)
-        
-        # Older versions of the API return paginated results this way
-        elif 'query-continue' in json_response:
-            query_continue_params = deepcopy(query_params)
-            query_continue_params['rvstartid'] = json_response['query-continue']['revisions']['rvstartid']
-            json_response = _get_json(url = query_url, params = query_continue_params)
-            revision_list += response_to_revisions(json_response)
-        
-        # If there are no more revisions, stop
-        else:
-            break
-
-    # Convert to a DataFrame
-    df = pd.DataFrame(revision_list)
-
-    # Add in some helpful fields to the DataFrame
-    final_title = json_response.get('query', {}).get('pages', [{}])[0].get('title', page_title)
-    df['page'] = final_title
-    if 'userid' in df.columns:
-        df['userid'] = df['userid'].fillna(0).apply(lambda x:str(int(x)))
-    if 'timestamp' in df.columns:
-        df['timestamp'] = pd.to_datetime(df['timestamp'])
-        df['date'] = df['timestamp'].apply(lambda x:x.date())
-        df['lag'] = df['timestamp'].diff()/pd.Timedelta(1,'s')
-        df['age'] = (df['timestamp'] - df['timestamp'].min())/pd.Timedelta(1,'d')
-    if 'size' in df.columns:
-        df['diff'] = df['size'].diff()
-
-    return df
-    
 def chunks(l, n=50):
-    """Yield fixed-size chunks from a list-like sequence.
+    """Split a list into fixed-size chunks.
 
-    Args:
-        l (list): Sequence to split into chunks.
-        n (int): Chunk size.
+    Parameters
+    ----------
+    l : list
+        List to split.
+    n : int, default 50
+        Maximum chunk size.
 
-    Yields:
-        list: Consecutive slices of `l` up to length `n`.
+    Yields
+    ------
+    list
+        Consecutive slices of `l` with up to `n` items.
     """
     for i in range(0, len(l), n):
-        yield l[i:i + n]
+        yield l[i : i + n]
 
-def get_redirects_linking_here(page_title, endpoint="en.wikipedia.org/w/api.php", namespace=0):
-    """Return redirect pages that link to a target page.
 
-    Args:
-        page_title (str): Target page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        namespace (int | str): Namespace filter for `linkshere`.
+def get_redirects_linking_here(
+    page_title, endpoint="en.wikipedia.org/w/api.php", namespace=0
+):
+    """Get the redirects that point to a page.
 
-    Returns:
-        list[str]: Redirect page titles that point to `page_title`.
+    Parameters
+    ----------
+    page_title : str
+        Title of the target page. It is not itself resolved if it is a redirect.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    namespace : int or str, default 0
+        Namespace of the redirects to include.
+
+    Returns
+    -------
+    list of str
+        Titles of redirects to the page.
     """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    
-    lh_list = list()
-    
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['titles'] = page_title
-    query_params['prop'] = 'linkshere'
-    query_params['lhprop'] = 'title|redirect'
-    query_params['lhnamespace'] = namespace
-    query_params['lhshow'] = 'redirect'
-    query_params['lhlimit'] = 500
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    # Make the query
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'linkshere' in json_response['query']['pages'][0]:
-        subquery_lh_list = json_response['query']['pages'][0]['linkshere']
-        lh_list += subquery_lh_list
-    
-        while True:
+    redirect_list = []
+    for json_response in _query(
+        endpoint,
+        titles=page_title,
+        prop="redirects",
+        rdprop="title",
+        rdnamespace=namespace,
+        rdlimit=500,
+    ):
+        for page in json_response.get("query", {}).get("pages", []):
+            redirect_list += [r["title"] for r in page.get("redirects", [])]
+    return redirect_list
 
-            if 'continue' not in json_response:
-                break
-
-            else:
-                query_continue_params = deepcopy(query_params)
-                query_continue_params['lhcontinue'] = json_response['continue']['lhcontinue']
-                json_response = _get_json(url = query_url, params = query_continue_params)
-                subquery_lh_list = json_response['query']['pages'][0]['linkshere']
-                lh_list += subquery_lh_list
-    
-    return [i['title'] for i in lh_list]
 
 def get_redirects_map(page_list, endpoint="en.wikipedia.org/w/api.php"):
-    """Return redirect mappings for a list of page titles.
+    """Map the redirects in a list of page titles to their targets.
 
-    Args:
-        page_list (list[str]): Page titles to resolve.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
+    Parameters
+    ----------
+    page_list : list of str
+        Page titles to resolve.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
 
-    Returns:
-        dict[str, str]: Mapping of redirect title -> canonical target title.
+    Returns
+    -------
+    dict of {str: str}
+        Redirect titles mapped to target titles. Titles that are not redirects
+        are omitted, and keys use MediaWiki's normalized form (for example,
+        spaces instead of underscores).
+
+    See Also
+    --------
+    get_page_redirects : Map every input title, as given, to its target.
     """
-    redirects_d = {}
-    
-    chunked = list(chunks(page_list,50))
-    
-    for chunk in chunked:
-        query_url = "https://{0}".format(endpoint)
-        query_params = {}
-        query_params['action'] = 'query'
-        query_params['prop'] = 'info'
-        query_params['titles'] = '|'.join(chunk)
-        query_params['redirects'] = 1
-        query_params['format'] = 'json'
-        query_params['formatversion'] = 2
-        json_response = _get_json(url=query_url,params=query_params)
-        
-        if 'redirects' in json_response['query']:
-            mapping = {redir['from']:redir['to'] for redir in json_response['query']['redirects']}
-            redirects_d.update(mapping)
-            
-    return redirects_d
-        
+    redirects_map = {}
+    for query in _query_titles(page_list, endpoint):
+        for redirect in query.get("redirects", []):
+            redirects_map[redirect["from"]] = redirect["to"]
+    return redirects_map
 
-def resolve_redirects(page_list,endpoint="en.wikipedia.org/w/api.php"):
-    """Resolve page titles to the titles returned by MediaWiki.
 
-    Args:
-        page_list (list[str]): Page titles to resolve.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
+def resolve_redirects(page_list, endpoint="en.wikipedia.org/w/api.php"):
+    """Resolve a list of page titles to their final titles.
 
-    Returns:
-        list[str]: Titles returned in API page order for each chunk.
+    Parameters
+    ----------
+    page_list : list of str
+        Page titles to resolve.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    list of str
+        Resolved titles. The API chooses the order and merges titles in the same
+        batch of 50 that resolve to the same page, so the list may not align
+        with `page_list`.
+
+    See Also
+    --------
+    get_page_redirects : Map every input title, as given, to its target.
     """
     resolved_page_list = []
-    
-    chunked = list(chunks(page_list,50))
-    
-    for chunk in chunked:
-        query_url = "https://{0}".format(endpoint)
-        query_params = {}
-        query_params['action'] = 'query'
-        query_params['prop'] = 'info'
-        query_params['titles'] = '|'.join(chunk)
-        query_params['redirects'] = 1
-        query_params['format'] = 'json'
-        query_params['formatversion'] = 2
-        json_response = _get_json(url=query_url,params=query_params)
-        
-        if 'pages' in json_response['query']:
-            pages = [page['title'] for page in json_response['query']['pages']]
-            resolved_page_list += pages
-            
+    for query in _query_titles(page_list, endpoint):
+        resolved_page_list += [page["title"] for page in query.get("pages", [])]
     return resolved_page_list
 
-def get_page_raw_content(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return parsed HTML content for the current page revision.
 
-    Args:
-        page_title (str): Page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
+def get_page_redirects(page_list, endpoint="en.wikipedia.org/w/api.php"):
+    """Map every title in a list of page titles to its final title.
 
-    Returns:
-        str: HTML string from `action=parse`, or an empty string if unavailable.
+    Parameters
+    ----------
+    page_list : list of str
+        Page titles to resolve.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    dict of {str: str}
+        Input titles mapped to target titles. Titles that are not redirects are
+        mapped to themselves, exactly as given.
     """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    #req = requests.get('https://{2}.wikipedia.org/w/api.php?action=parse&format=json&page={0}&redirects={1}&prop=text&disableeditsection=1&disabletoc=1'.format(page_title,redirects,lang))
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['page'] = page_title
-    query_params['redirects'] = redirects
-    query_params['prop'] = 'text'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'parse' in json_response.keys():
-        markup = json_response['parse']['text']
-        final_title = json_response['parse']['title']
-    else:
-        markup = str()
-        final_title = page_title
-    
-    return markup
+    normalized = {}
+    redirects = {}
+    for query in _query_titles(page_list, endpoint):
+        normalized.update({n["from"]: n["to"] for n in query.get("normalized", [])})
+        redirects.update({r["from"]: r["to"] for r in query.get("redirects", [])})
 
-def parse_to_links(input,is_json=True):
-    """Extract internal wiki-link titles from parsed HTML content.
-
-    Args:
-        input (dict | str): Parse JSON payload or raw HTML string.
-        is_json (bool): Whether `input` is a parse JSON response.
-
-    Returns:
-        list[str]: Link titles in approximate document order (duplicates kept).
-    """
-    # Initialize an empty list to store the links
-    outlinks_list = []
-    
-    if is_json:
-        page_html = input['parse']['text']#['*']
-    else:
-        page_html = input
-
-    # Parse the HTML into Beautiful Soup
-    soup = BeautifulSoup(page_html,'lxml')
-
-    # Remove sections at end
-    bad_sections = ['See_also','Notes','References','Bibliography','External_links']
-    bad_titles = ['Special:','Wikipedia:','Help:','Template:','Category:','International Standard','Portal:','s:','File:','Digital object identifier','(page does not exist)']
-    
-    sections = soup.find_all('h2')
-    for section in sections:
-        section_id = _extract_section_id(section)
-        if section_id in bad_sections:
-
-            # Clean out the divs
-            div_siblings = section.find_next_siblings('div')
-            for sibling in div_siblings:
-                sibling.clear()
-
-            # Clean out the ULs
-            ul_siblings = section.find_next_siblings('ul')
-            for sibling in ul_siblings:
-                sibling.clear()
-
-    # Delete tags associated with templates
-    for tag in soup.find_all('tr'):
-        tag.replace_with('')
-
-    # For each paragraph tag, extract the titles within the links
-    for para in soup.find_all('p'):
-        for link in para.find_all('a'):
-            if link.has_attr('title'):
-                title = link['title']
-                # Ignore links that aren't interesting or are redlinks
-                if all(bad not in title for bad in bad_titles) and 'redlink' not in link.get('href', ''):
-                    outlinks_list.append(title)
-
-    # For each unordered list, extract the titles within the child links
-    for unordered_list in soup.find_all('ul'):
-        for item in unordered_list.find_all('li'):
-            for link in item.find_all('a'):
-                if link.has_attr('title'):
-                    title = link['title']
-                    # Ignore links that aren't interesting or are redlinks
-                    if all(bad not in title for bad in bad_titles) and 'redlink' not in link.get('href', ''):
-                        outlinks_list.append(title)
-    
-    return outlinks_list
-        
-def get_revision_raw_content(revid, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return parsed HTML content for a specific revision id.
-
-    Args:
-        revid (int | str): Revision id.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Unused for revision lookups; kept for API compatibility.
-
-    Returns:
-        str: HTML string from `action=parse`, or an empty string if unavailable.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    #req = requests.get('https://{2}.wikipedia.org/w/api.php?action=parse&format=json&page={0}&redirects={1}&prop=text&disableeditsection=1&disabletoc=1'.format(page_title,redirects,lang))
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['oldid'] = revid
-    query_params['prop'] = 'text'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'parse' in json_response.keys():
-        return json_response['parse']['text']
-    else:
-        return str()
-    
-def get_page_outlinks(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return internal wiki-links for the current page revision.
-
-    Args:
-        page_title (str): Page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
-
-    Returns:
-        list[str]: Outlink titles extracted from parsed page HTML.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    #req = requests.get('https://{2}.wikipedia.org/w/api.php?action=parse&format=json&page={0}&redirects={1}&prop=text&disableeditsection=1&disabletoc=1'.format(page_title,redirects,lang))
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['page'] = page_title
-    query_params['redirects'] = redirects
-    query_params['prop'] = 'text'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'parse' in json_response.keys():
-        links = parse_to_links(json_response)
-        final_title = json_response['parse']['title']
-    else:
-        links = list()
-        final_title = page_title
-        
-    return links    
-    
-def get_revision_outlinks(revid, endpoint='en.wikipedia.org/w/api.php'):
-    """Return internal wiki-links for a specific revision id.
-
-    Args:
-        revid (int | str): Revision id.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-
-    Returns:
-        list[str]: Outlink titles extracted from parsed revision HTML.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    #req = requests.get('https://{2}.wikipedia.org/w/api.php?action=parse&format=json&page={0}&redirects={1}&prop=text&disableeditsection=1&disabletoc=1'.format(page_title,redirects,lang))
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['oldid'] = revid
-    query_params['prop'] = 'text'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'parse' in json_response.keys():
-        return parse_to_links(json_response)
-    else:
-        return list()
-    
-def get_page_externallinks(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return external links from the current page revision.
-
-    Args:
-        page_title (str): Page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
-
-    Returns:
-        list[str]: External URLs from `action=parse`.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    # req = requests.get('https://{2}.wikipedia.org/w/api.php?action=parse&format=json&oldid={0}&redirects={1}&prop=externallinks&disableeditsection=1&disabletoc=1'.format(revid,redirects,lang))
-    
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['page'] = page_title
-    query_params['redirects'] = redirects
-    query_params['prop'] = 'externallinks'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    links = list()
-    if 'parse' in json_response.keys():
-        if 'externallinks' in json_response['parse']:
-            links = json_response['parse']['externallinks']
-        
-    return links
-            
-def get_revision_externallinks(revid, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return external links from a specific revision id.
-
-    Args:
-        revid (int | str): Revision id.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Unused for revision lookups; kept for API compatibility.
-
-    Returns:
-        list[str]: External URLs from `action=parse`.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    # req = requests.get('https://{2}.wikipedia.org/w/api.php?action=parse&format=json&oldid={0}&redirects={1}&prop=externallinks&disableeditsection=1&disabletoc=1'.format(revid,redirects,lang))
-    
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['oldid'] = revid
-    query_params['prop'] = 'externallinks'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    links = list()
-    if 'parse' in json_response.keys():
-        if 'externallinks' in json_response['parse']:
-            links = json_response['parse']['externallinks']
-        
-    return links
-        
-def parse_to_text(input,is_json=True,parse_text=True):
-    """Convert parsed HTML to paragraph text or paragraph HTML blocks.
-
-    Args:
-        input (dict | str): Parse JSON payload or raw HTML string.
-        is_json (bool): Whether `input` is a parse JSON response.
-        parse_text (bool): If True, return plain text with numeric citations removed.
-
-    Returns:
-        str: Newline-delimited paragraph content.
-    """
-    if is_json:
-        page_html = input['parse']['text']#['*']
-    else:
-        page_html = input
-    
-    # Parse the HTML into Beautiful Soup
-    soup = BeautifulSoup(page_html,'lxml')
-
-    # Remove sections at end
-    bad_sections = ['See_also','Notes','References','Bibliography','External_links']
-    sections = soup.find_all('h2')
-    for section in sections:
-        section_id = _extract_section_id(section)
-        if section_id in bad_sections:
-
-            # Clean out the divs
-            div_siblings = section.find_next_siblings('div')
-            for sibling in div_siblings:
-                sibling.clear()
-
-            # Clean out the ULs
-            ul_siblings = section.find_next_siblings('ul')
-            for sibling in ul_siblings:
-                sibling.clear()
-
-    # Get all the paragraphs
-    paras = soup.find_all('p')
-
-    text_list = []
-
-    for para in paras:
-        if parse_text:
-            _s = para.text
-            # Remove the citations
-            _s = re.sub(r'\[[0-9]+\]','',_s)
-            text_list.append(_s)
-        else:
-            text_list.append(str(para))
-
-    return '\n'.join(text_list)
-    
-def get_page_content(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1, parsed_text=1):
-    """Return paragraph content for the current page revision.
-
-    Args:
-        page_title (str): Page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
-        parsed_text (int | bool): True for plain text, False for paragraph HTML.
-
-    Returns:
-        str: Paragraph content, or an empty string if parsing fails.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['page'] = page_title
-    query_params['redirects'] = redirects
-    query_params['prop'] = 'text'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'parse' in json_response.keys():
-        return parse_to_text(json_response, parse_text=bool(parsed_text))
-    return str()
-    
-    
-def get_revision_content(revid,endpoint='en.wikipedia.org/w/api.php',parsed_text=1):
-    """Return paragraph content for a specific revision id.
-
-    Args:
-        revid (int | str): Revision id.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        parsed_text (int | bool): True for plain text, False for paragraph HTML.
-
-    Returns:
-        str: Paragraph content, or an empty string if parsing fails.
-    """
-    
-    # Get the response from the API for a query
-    # After passing a page title, the API returns the HTML markup of the current article version within a JSON payload
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'parse'
-    query_params['oldid'] = revid
-    query_params['prop'] = 'text'
-    query_params['disableeditsection'] = 1
-    query_params['disabletoc'] = 1
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'parse' in json_response.keys():
-        return parse_to_text(json_response, parse_text=bool(parsed_text))
-    return str()
-    
-def get_page_redirects(page_list,endpoint='en.wikipedia.org/w/api.php'):
-    """Return redirect targets for each input page title.
-
-    Args:
-        page_list (list[str]): Page titles to inspect.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-
-    Returns:
-        dict[str, str]: Mapping of original title -> resolved target title.
-    """
-
-    chunked_page_list = list(chunks(page_list))
-    
     page_redirects = {}
-    
-    for chunk in chunked_page_list:
-        page_titles = '|'.join(chunk)
-        
-        # Set up the query
-        query_url = "https://{0}".format(endpoint)
-        query_params = {}
-        query_params['action'] = 'query'
-        query_params['titles'] = page_titles
-        query_params['prop'] = 'info'
-        query_params['format'] = 'json'
-        query_params['redirects'] = 1
-        query_params['formatversion'] = 2
-        
-        # Make the query
-        json_response = _get_json(url = query_url, params = query_params)
-
-        # Add the redirects to the dictionary
-        if 'redirects' in json_response['query']:
-
-            for _rd in json_response['query']['redirects']:
-                page_redirects[_rd['from']] = _rd['to']
-            
-    # Include the non-redirects for the sake of completeness
     for page in page_list:
-        if page not in page_redirects:
-            page_redirects[page] = page
-            
+        # Redirects are keyed by normalized title and can point to each other
+        title = normalized.get(page, page)
+        target = page
+        visited = set()
+        while title in redirects and title not in visited:
+            visited.add(title)
+            title = target = redirects[title]
+        page_redirects[page] = target
     return page_redirects
 
-def get_interlanguage_links(page_title, endpoint='en.wikipedia.org/w/api.php', redirects=1):
-    """Return interlanguage page-title mappings for a page.
 
-    Args:
-        page_title (str): Source page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects.
+def get_page_raw_content(
+    page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
+):
+    """Get the rendered HTML of the current version of a page.
 
-    Returns:
-        dict[str, str]: Mapping of language code -> localized title.
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+
+    Returns
+    -------
+    str
+        Page HTML.
+
+    Raises
+    ------
+    RuntimeError
+        If the page does not exist.
     """
-    
-    #query_string = "https://{1}.wikipedia.org/w/api.php?action=query&format=json&prop=langlinks&formatversion=2&titles={0}&llprop=autonym|langname&lllimit=500".format(page_title,lang)
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['prop'] = 'langlinks'
-    query_params['titles'] = page_title
-    query_params['redirects'] = redirects
-    query_params['llprop'] = 'autonym|langname'
-    query_params['lllimit'] = 500
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    json_response = _get_json(url=query_url,params=query_params)
-    
-    interlanguage_link_dict = dict()
-    start_lang = endpoint.split('.')[0]
-    if 'title' in json_response['query']['pages'][0]:
-        final_title = json_response['query']['pages'][0]['title']
-        interlanguage_link_dict[start_lang] = final_title
-    else:
-        final_title = page_title
-        interlanguage_link_dict[start_lang] = final_title
+    return _parse(endpoint, "text", redirects=redirects, page=page_title)
 
-    if 'langlinks' in json_response['query']['pages'][0]:
-        langlink_dict = json_response['query']['pages'][0]['langlinks']
 
-        for d in langlink_dict:
-            lang = d['lang']
-            title = d['title']
-            interlanguage_link_dict[lang] = title
-            
-    return interlanguage_link_dict
-    
-def get_pageviews(page_title,endpoint='en.wikipedia.org',start='20150701',stop='today',useragent=None):
-    """Return daily pageviews for a page via Wikimedia REST.
+def get_revision_raw_content(revid, endpoint="en.wikipedia.org/w/api.php", redirects=1):
+    """Get the rendered HTML of a revision.
 
-    Args:
-        page_title (str): Page title.
-        endpoint (str): Wikimedia project domain, for example `en.wikipedia.org`.
-        start (str | datetime-like): Start date in `YYYYMMDD` or parseable format.
-        stop (str | datetime-like): End date in `YYYYMMDD` or parseable format.
-        useragent (str | None): Optional per-request `User-Agent` override.
+    Parameters
+    ----------
+    revid : int or str
+        Revision ID.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Has no effect; kept for backward compatibility.
 
-    Returns:
-        pandas.Series: Daily view counts indexed by timestamp.
+    Returns
+    -------
+    str
+        Revision HTML.
 
-    Raises:
-        KeyError: If the REST payload does not include an `items` field.
+    Raises
+    ------
+    RuntimeError
+        If the revision does not exist or is not public.
     """
-            
-    quoted_page_title = quote(page_title, safe='')
-    date_from = datetime.strftime(pd.to_datetime(start),'%Y%m%d')
-    date_to = datetime.strftime(pd.to_datetime(stop),'%Y%m%d')
-    
-    #for access in ['all-access','desktop','mobile-app','mobile-web']:
-    #for agent in ['all-agents','user','spider','bot']:
-    s = "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/{1}/{2}/{3}/{0}/daily/{4}/{5}".format(quoted_page_title,endpoint,'all-access','user',date_from,date_to)
-    effective_useragent = useragent if useragent else DEFAULT_USER_AGENT
-    headers = {'User-Agent':effective_useragent}
-    json_response = _get_json(s,headers=headers)
-    
-    if 'items' in json_response:
-        df = pd.DataFrame(json_response['items'])
-    else:
-        raise KeyError('There is no "items" key in the JSON response.')
-        
-    df = df[['timestamp','views']]
-    df['timestamp'] = pd.to_datetime(df['timestamp'],format='%Y%m%d%H')
-    s = df.set_index('timestamp')['views']
-        
-    return s
-    
-def get_category_memberships(page_title,endpoint='en.wikipedia.org/w/api.php'):
-    """Return category memberships for a page.
+    return _parse(endpoint, "text", oldid=revid)
 
-    Args:
-        page_title (str): Page title.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
 
-    Returns:
-        list[str]: Category titles (including `Category:` prefix).
+def parse_to_links(input, is_json=True):
+    """Extract the titles of internal links from page HTML.
+
+    Parameters
+    ----------
+    input : dict or str
+        JSON response from `action=parse` with `formatversion=2`, or an HTML
+        string.
+    is_json : bool, default True
+        Whether `input` is a JSON response instead of an HTML string.
+
+    Returns
+    -------
+    list of str
+        Titles of links in paragraphs and bulleted lists, in document order. A
+        title appears once for each time it is linked.
+
+    Notes
+    -----
+    Links in tables (such as infoboxes), links in end-of-article sections (such
+    as "See also" and "References"), interwiki links, links to missing pages, and
+    links to non-article namespaces are ignored. The section and namespace names
+    are in English, so those two filters are less effective on other language
+    editions.
     """
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['prop'] = 'categories'
-    query_params['titles'] = page_title
-    query_params['clprop'] = 'timestamp'
-    query_params['clshow'] = '!hidden'
-    query_params['cllimit'] = 500
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-    
-    categories = list()
-    json_response = _get_json(url=query_url,params=query_params)
-    while True:
-        if 'pages' in json_response['query']:
-            if 'categories' in json_response['query']['pages'][0]:
-                for category in json_response['query']['pages'][0]['categories']:
-                    title = category['title']
-                    categories.append(title)
+    page_html = input["parse"]["text"] if is_json else input
+    soup = BeautifulSoup(page_html, "lxml")
+    _remove_end_sections(soup)
 
-        if 'continue' not in json_response:
-            break
+    # Tables are usually infoboxes and other templates
+    for row in soup.find_all("tr"):
+        row.extract()
 
-        query_continue_params = deepcopy(query_params)
-        query_continue_params['clcontinue'] = json_response['continue']['clcontinue']
-        json_response = _get_json(url=query_url, params=query_continue_params)
-            
+    outlinks_list = []
+    for link in soup.select("p a[title], ul li a[title]"):
+        title = link["title"]
+        if (
+            "extiw" not in link.get("class", [])
+            and "redlink=1" not in link.get("href", "")
+            and not title.startswith(IGNORED_TITLE_PREFIXES)
+            and not title.endswith(IGNORED_TITLE_SUFFIXES)
+        ):
+            outlinks_list.append(title)
+    return outlinks_list
+
+
+def parse_to_text(input, is_json=True, parse_text=True):
+    """Extract the paragraphs from page HTML.
+
+    Parameters
+    ----------
+    input : dict or str
+        JSON response from `action=parse` with `formatversion=2`, or an HTML
+        string.
+    is_json : bool, default True
+        Whether `input` is a JSON response instead of an HTML string.
+    parse_text : bool, default True
+        Whether to return plain text without numeric citations, such as "[1]",
+        instead of the paragraphs' HTML.
+
+    Returns
+    -------
+    str
+        Paragraphs separated by newlines.
+
+    Notes
+    -----
+    End-of-article sections (such as "See also" and "References") are ignored.
+    The section names are in English, so this filter is less effective on other
+    language editions.
+    """
+    page_html = input["parse"]["text"] if is_json else input
+    soup = BeautifulSoup(page_html, "lxml")
+    _remove_end_sections(soup)
+
+    paragraphs = soup.find_all("p")
+    if parse_text:
+        return "\n".join(re.sub(r"\[[0-9]+\]", "", p.text) for p in paragraphs)
+    return "\n".join(str(p) for p in paragraphs)
+
+
+def get_page_outlinks(page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1):
+    """Get the internal links in the current version of a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+
+    Returns
+    -------
+    list of str
+        Titles of linked pages. See `parse_to_links` for which links are
+        included.
+
+    Raises
+    ------
+    RuntimeError
+        If the page does not exist.
+    """
+    page_html = get_page_raw_content(page_title, endpoint, redirects)
+    return parse_to_links(page_html, is_json=False)
+
+
+def get_revision_outlinks(revid, endpoint="en.wikipedia.org/w/api.php"):
+    """Get the internal links in a revision.
+
+    Parameters
+    ----------
+    revid : int or str
+        Revision ID.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    list of str
+        Titles of linked pages. See `parse_to_links` for which links are
+        included.
+
+    Raises
+    ------
+    RuntimeError
+        If the revision does not exist or is not public.
+    """
+    return parse_to_links(get_revision_raw_content(revid, endpoint), is_json=False)
+
+
+def get_page_externallinks(
+    page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
+):
+    """Get the external links in the current version of a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+
+    Returns
+    -------
+    list of str
+        External URLs, including those in references.
+
+    Raises
+    ------
+    RuntimeError
+        If the page does not exist.
+    """
+    return _parse(endpoint, "externallinks", redirects=redirects, page=page_title)
+
+
+def get_revision_externallinks(
+    revid, endpoint="en.wikipedia.org/w/api.php", redirects=1
+):
+    """Get the external links in a revision.
+
+    Parameters
+    ----------
+    revid : int or str
+        Revision ID.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Has no effect; kept for backward compatibility.
+
+    Returns
+    -------
+    list of str
+        External URLs, including those in references.
+
+    Raises
+    ------
+    RuntimeError
+        If the revision does not exist or is not public.
+    """
+    return _parse(endpoint, "externallinks", oldid=revid)
+
+
+def get_page_content(
+    page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1, parsed_text=1
+):
+    """Get the paragraphs in the current version of a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+    parsed_text : bool or int, default 1
+        Whether to return plain text instead of the paragraphs' HTML.
+
+    Returns
+    -------
+    str
+        Paragraphs separated by newlines. See `parse_to_text` for what is
+        included.
+
+    Raises
+    ------
+    RuntimeError
+        If the page does not exist.
+    """
+    page_html = get_page_raw_content(page_title, endpoint, redirects)
+    return parse_to_text(page_html, is_json=False, parse_text=parsed_text)
+
+
+def get_revision_content(revid, endpoint="en.wikipedia.org/w/api.php", parsed_text=1):
+    """Get the paragraphs in a revision.
+
+    Parameters
+    ----------
+    revid : int or str
+        Revision ID.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    parsed_text : bool or int, default 1
+        Whether to return plain text instead of the paragraphs' HTML.
+
+    Returns
+    -------
+    str
+        Paragraphs separated by newlines. See `parse_to_text` for what is
+        included.
+
+    Raises
+    ------
+    RuntimeError
+        If the revision does not exist or is not public.
+    """
+    revision_html = get_revision_raw_content(revid, endpoint)
+    return parse_to_text(revision_html, is_json=False, parse_text=parsed_text)
+
+
+def get_interlanguage_links(
+    page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
+):
+    """Get the titles of a page in other language editions.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+
+    Returns
+    -------
+    dict of {str: str}
+        Language codes mapped to page titles. The page itself is included under
+        the first part of `endpoint`, for example `en`.
+    """
+    interlanguage_links = {endpoint.split(".")[0]: page_title}
+    for json_response in _query(
+        endpoint,
+        redirects=redirects,
+        titles=page_title,
+        prop="langlinks",
+        lllimit=500,
+    ):
+        for page in json_response.get("query", {}).get("pages", []):
+            interlanguage_links[endpoint.split(".")[0]] = page["title"]
+            for link in page.get("langlinks", []):
+                interlanguage_links[link["lang"]] = link["title"]
+    return interlanguage_links
+
+
+def get_pageviews(
+    page_title,
+    endpoint="en.wikipedia.org",
+    start="20150701",
+    stop="today",
+    useragent=None,
+):
+    """Get the daily pageviews of a page from the Wikimedia REST API.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title. Redirects are not resolved and have their own pageviews.
+    endpoint : str, default "en.wikipedia.org"
+        Wikimedia project domain, without the `/w/api.php` path.
+    start : str or datetime-like, default "20150701"
+        Inclusive start date. Data begins on July 1, 2015.
+    stop : str or datetime-like, default "today"
+        Inclusive end date.
+    useragent : str, optional
+        `User-Agent` header to use instead of the default.
+
+    Returns
+    -------
+    pandas.Series
+        Daily views by human users on all platforms, indexed by timestamp. Days
+        without data are omitted.
+
+    Raises
+    ------
+    requests.HTTPError
+        If the request fails, including a 404 status when there is no data for
+        the page and dates.
+    """
+    url = "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/{}".format(
+        "/".join(
+            [
+                endpoint,
+                "all-access",
+                "user",
+                quote(page_title, safe=""),
+                "daily",
+                _format_date(start, "%Y%m%d"),
+                _format_date(stop, "%Y%m%d"),
+            ]
+        )
+    )
+    headers = {"User-Agent": useragent} if useragent else None
+    df = pd.DataFrame(_get_json(url, headers=headers)["items"])
+    df["timestamp"] = pd.to_datetime(df["timestamp"], format="%Y%m%d%H")
+    return df.set_index("timestamp")["views"]
+
+
+def get_category_memberships(page_title, endpoint="en.wikipedia.org/w/api.php"):
+    """Get the categories that a page belongs to.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title. Redirects are not resolved.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    list of str
+        Category titles, including the `Category:` prefix. Hidden categories are
+        omitted.
+    """
+    categories = []
+    for json_response in _query(
+        endpoint, titles=page_title, prop="categories", clshow="!hidden", cllimit=500
+    ):
+        for page in json_response.get("query", {}).get("pages", []):
+            categories += [c["title"] for c in page.get("categories", [])]
     return categories
 
-def get_category_subcategories(category_title,endpoint='en.wikipedia.org/w/api.php'):
-    """Return subcategories of a category.
 
-    Args:
-        category_title (str): Category name with or without `Category:` prefix.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
+def get_category_subcategories(
+    category_title, endpoint="en.wikipedia.org/w/api.php", prepend=True
+):
+    """Get the immediate subcategories of a category.
 
-    Returns:
-        list[str]: Subcategory titles (including `Category:` prefix).
+    Parameters
+    ----------
+    category_title : str
+        Category title with or without the `Category:` prefix.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    prepend : bool, default True
+        Whether to prepend `Category:` when it is missing. Use False for titles
+        with a localized prefix, such as `Catégorie:`.
+
+    Returns
+    -------
+    list of str
+        Subcategory titles, including the `Category:` prefix.
     """
-    # Replace spaces with underscores
-    category_title = category_title.replace(' ','_')
-    
-    # Make sure "Category:" appears in the title
-    if 'Category:' not in category_title:
-        category_title = 'Category:' + category_title
-    
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['list'] = 'categorymembers'
-    query_params['cmtitle'] = category_title
-    query_params['cmtype'] = 'subcat'
-    query_params['cmprop'] = 'title'
-    query_params['cmlimit'] = 500
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-        
-    members = list()
-    json_response = _get_json(url = query_url, params = query_params)
-    while True:
-        if 'categorymembers' in json_response['query']:
-            for member in json_response['query']['categorymembers']:
-                members.append(member['title'])
+    subcategories = []
+    for json_response in _query(
+        endpoint,
+        list="categorymembers",
+        cmtitle=_format_category_title(category_title, prepend),
+        cmtype="subcat",
+        cmprop="title",
+        cmlimit=500,
+    ):
+        members = json_response.get("query", {}).get("categorymembers", [])
+        subcategories += [m["title"] for m in members]
+    return subcategories
 
-        if 'continue' not in json_response:
-            break
 
-        query_continue_params = deepcopy(query_params)
-        query_continue_params['cmcontinue'] = json_response['continue']['cmcontinue']
-        json_response = _get_json(url = query_url, params = query_continue_params)
-            
-    return members
+def get_category_members(
+    category_title,
+    depth=1,
+    endpoint="en.wikipedia.org/w/api.php",
+    namespace=0,
+    prepend=True,
+):
+    """Get the pages in a category and its subcategories.
 
-def get_category_members(category_title,depth=1,endpoint='en.wikipedia.org/w/api.php',namespace=0,prepend=True):
-    """Return members of a category, optionally recursing into subcategories.
+    Parameters
+    ----------
+    category_title : str
+        Category title with or without the `Category:` prefix.
+    depth : int, default 1
+        Levels of subcategories to include. Use 0 for only the category itself.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    namespace : int or str, default 0
+        Namespace of the members to include.
+    prepend : bool, default True
+        Whether to prepend `Category:` when it is missing. Use False for titles
+        with a localized prefix, such as `Catégorie:`.
 
-    Args:
-        category_title (str): Category name with or without `Category:` prefix.
-        depth (int): Recursion depth for traversing subcategories.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        namespace (int | str): Namespace filter passed to `cmnamespace`.
-        prepend (bool): If True, prepend `Category:` when missing.
+    Returns
+    -------
+    list of str
+        Unique member titles, starting with those in the category itself.
 
-    Returns:
-        list[str]: Member titles across the requested traversal depth.
+    Notes
+    -----
+    At least one request is made for every category visited, so large values of
+    `depth` can be very slow.
     """
-    # Replace spaces with underscores
-    category_title = category_title.replace(' ','_')
-    
-    # Make sure "Category:" appears in the title
-    if prepend and 'Category:' not in category_title:
-        category_title = 'Category:' + category_title
-    
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['list'] = 'categorymembers'
-    query_params['cmtitle'] = category_title
-    query_params['cmprop'] = 'title'
-    query_params['cmnamespace'] = namespace
-    query_params['cmlimit'] = 500
-    query_params['format'] = 'json'
-    query_params['formatversion'] = 2
-        
-    json_response = _get_json(url = query_url, params = query_params)
+    members = []
+    categories = [_format_category_title(category_title, prepend)]
+    visited = set(categories)
 
-    members = list()
-    
-    if depth < 0:
-        return members
-    
-    if 'categorymembers' in json_response['query']:
-        for member in json_response['query']['categorymembers']:
-            members.append(member['title'])
-            
-    while True:
-        if 'continue' in json_response:
-            query_continue_params = deepcopy(query_params)
-            query_continue_params['cmcontinue'] = json_response['continue']['cmcontinue']
-            json_response = _get_json(url = query_url, params = query_continue_params)
-            if 'categorymembers' in json_response['query']:
-                for member in json_response['query']['categorymembers']:
-                    members.append(member['title'])
-        else:
-            break
-            
-    subcats = get_category_subcategories(category_title,endpoint=endpoint)
-    
-    for subcat in subcats:
-        members += get_category_members(subcat,depth=depth-1,endpoint=endpoint,namespace=namespace)
-            
-    return members
+    # Visit one level of categories at a time, skipping any already visited
+    for level in range(depth + 1):
+        subcategories = []
+        for category in categories:
+            for json_response in _query(
+                endpoint,
+                list="categorymembers",
+                cmtitle=category,
+                cmprop="title",
+                cmnamespace=namespace,
+                cmlimit=500,
+            ):
+                results = json_response.get("query", {}).get("categorymembers", [])
+                members += [m["title"] for m in results]
 
-def get_user_info(username_list,endpoint='en.wikipedia.org/w/api.php'):
-    """Return metadata for one or more users.
+            if level < depth:
+                for subcategory in get_category_subcategories(
+                    category, endpoint, prepend=False
+                ):
+                    if subcategory not in visited:
+                        visited.add(subcategory)
+                        subcategories.append(subcategory)
+        categories = subcategories
 
-    Args:
-        username_list (list[str]): Usernames to query.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
+    # Pages can belong to several of the categories
+    return list(dict.fromkeys(members))
 
-    Returns:
-        list[dict]: User metadata entries returned by `list=users`.
+
+def get_user_info(username_list, endpoint="en.wikipedia.org/w/api.php"):
+    """Get account information for a list of users.
+
+    Parameters
+    ----------
+    username_list : list of str
+        Usernames.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    list of dict
+        User ID, name, edit count, registration date, groups, gender, and any
+        block information for each user. Users that do not exist have a
+        `missing` key instead.
     """
     users_info = []
-    
-    chunked_username_list = list(chunks(username_list,50))
-    
-    for chunk in chunked_username_list:
-        usernames = '|'.join(chunk)
-        
-        query_url = "https://{0}".format(endpoint)
-        query_params = {}
-        query_params['action'] = 'query'
-        query_params['list'] = 'users'
-        query_params['ususers'] = usernames
-        query_params['usprop'] = 'blockinfo|groups|editcount|registration|gender'
-        query_params['format'] = 'json'
-        query_params['formatversion'] = 2
-        
-        json_response = _get_json(url = query_url, params = query_params)
-        if 'query' in json_response:
-            users_info += json_response['query']['users']
-    
+    for chunk in chunks(username_list, 50):
+        for json_response in _query(
+            endpoint,
+            list="users",
+            ususers="|".join(chunk),
+            usprop="blockinfo|groups|editcount|registration|gender",
+        ):
+            users_info += json_response.get("query", {}).get("users", [])
     return users_info
 
-def get_user_contributions(username,endpoint='en.wikipedia.org/w/api.php', redirects=1,start='2001-01-01',stop='today'):
-    """Return user contributions within a date/time interval.
 
-    Args:
-        username (str): Username to query.
-        endpoint (str): MediaWiki `api.php` endpoint host/path.
-        redirects (int | bool): Whether to resolve redirects on returned titles.
-        start (str | datetime-like): Inclusive window start.
-        stop (str | datetime-like): Inclusive window end.
+def get_user_contributions(
+    username,
+    endpoint="en.wikipedia.org/w/api.php",
+    redirects=1,
+    start="2001-01-01",
+    stop="today",
+):
+    """Get the contributions of a user between two dates.
 
-    Returns:
-        pandas.DataFrame: User contribution records with parsed timestamp/date
-        fields when available.
+    Parameters
+    ----------
+    username : str
+        Username.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Has no effect; kept for backward compatibility.
+    start : str or datetime-like, default "2001-01-01"
+        Inclusive start of the window, in UTC.
+    stop : str or datetime-like, default "today"
+        Inclusive end of the window, in UTC. `"today"` is the current time.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per contribution in chronological order, with a computed `date`
+        field. A user without contributions returns an empty DataFrame.
+
+    Notes
+    -----
+    A date without a time means midnight, so `stop="2024-12-31"` excludes
+    contributions made during December 31. Use `stop="2025-01-01"` to include
+    them.
     """
-    start = datetime.strftime(pd.to_datetime(start), '%Y-%m-%dT%H:%M:%SZ')
-    stop = datetime.strftime(pd.to_datetime(stop), '%Y-%m-%dT%H:%M:%SZ')
-    
-    revision_list = list()
-    
-    # Set up the query
-    query_url = "https://{0}".format(endpoint)
-    query_params = {}
-    query_params['action'] = 'query'
-    query_params['list'] = 'usercontribs'
-    query_params['ucuser'] = username
-    query_params['ucprop'] = 'ids|title|comment|timestamp|flags|size|sizediff'
-    query_params['ucstart'] = start
-    query_params['ucend'] = stop
-    query_params['uclimit'] = 500
-    query_params['ucdir'] = 'newer'
-    query_params['format'] = 'json'
-    query_params['redirects'] = redirects
-    query_params['formatversion'] = 2
-    
-    # Make the query
-    json_response = _get_json(url = query_url, params = query_params)
-    
-    if 'query' in json_response:
-        
-        subquery_revision_list = json_response['query']['usercontribs']
+    contributions = []
+    for json_response in _query(
+        endpoint,
+        list="usercontribs",
+        ucuser=username,
+        ucprop="ids|title|comment|timestamp|flags|size|sizediff",
+        ucstart=_format_date(start),
+        ucend=_format_date(stop),
+        ucdir="newer",
+        uclimit=500,
+    ):
+        contributions += json_response.get("query", {}).get("usercontribs", [])
 
-        revision_list += subquery_revision_list
-
-        while True:
-
-            if 'continue' not in json_response:
-                break
-
-            else:
-                query_continue_params = deepcopy(query_params)
-                query_continue_params['uccontinue'] = json_response['continue']['uccontinue']
-                json_response = _get_json(url = query_url, params = query_continue_params)
-                subquery_revision_list = json_response['query']['usercontribs']
-                revision_list += subquery_revision_list
-                #time.sleep(1)
-       
-    df = pd.DataFrame(revision_list)
-    
-    if len(df.columns) > 0:
-        if 'timestamp' in df.columns:
-            df['timestamp'] = pd.to_datetime(df['timestamp'])
-            df['date'] = df['timestamp'].apply(lambda x:x.date())
-        if 'userid' in df.columns:
-            df['userid'] = df['userid'].fillna(0).apply(lambda x:str(int(x)))
-
+    df = pd.DataFrame(contributions)
+    _add_common_fields(df)
     return df
