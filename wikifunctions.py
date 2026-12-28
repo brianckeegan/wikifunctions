@@ -617,6 +617,54 @@ def get_revision_raw_content(revid, endpoint="en.wikipedia.org/w/api.php", redir
     return _parse(endpoint, "text", oldid=revid)
 
 
+def get_page_wikitext(page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1):
+    """Get the wikitext source of the current version of a page.
+
+    Parameters
+    ----------
+    page_title : str
+        Page title.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    redirects : bool or int, default 1
+        Whether to resolve redirects.
+
+    Returns
+    -------
+    str
+        Page wikitext.
+
+    Raises
+    ------
+    RuntimeError
+        If the page does not exist.
+    """
+    return _parse(endpoint, "wikitext", redirects=redirects, page=page_title)
+
+
+def get_revision_wikitext(revid, endpoint="en.wikipedia.org/w/api.php"):
+    """Get the wikitext source of a revision.
+
+    Parameters
+    ----------
+    revid : int or str
+        Revision ID.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    str
+        Revision wikitext.
+
+    Raises
+    ------
+    RuntimeError
+        If the revision does not exist or is not public.
+    """
+    return _parse(endpoint, "wikitext", oldid=revid)
+
+
 def parse_to_links(input, is_json=True):
     """Extract the titles of internal links from page HTML.
 

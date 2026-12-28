@@ -49,6 +49,8 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 | --- | --- | --- |
 | `get_page_raw_content` | Page title | HTML of the current version |
 | `get_revision_raw_content` | Revision ID | HTML of the revision |
+| `get_page_wikitext` | Page title | Wikitext source of the current version |
+| `get_revision_wikitext` | Revision ID | Wikitext source of the revision |
 | `get_page_content` | Page title | Paragraphs of the current version, as text or HTML |
 | `get_revision_content` | Revision ID | Paragraphs of the revision, as text or HTML |
 
@@ -133,6 +135,7 @@ print(len(revs_2024))
 
 ```python
 html = wf.get_page_raw_content("Ada Lovelace")
+wikitext = wf.get_page_wikitext("Ada Lovelace")
 text = wf.get_page_content("Ada Lovelace")
 print(text[:500])
 
