@@ -53,6 +53,7 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 | `get_revision_wikitext` | Revision ID | Wikitext source of the revision |
 | `get_page_content` | Page title | Paragraphs of the current version, as text or HTML |
 | `get_revision_content` | Revision ID | Paragraphs of the revision, as text or HTML |
+| `get_revision_diff` | Two revision IDs | Dictionary of removed and added wikitext lines, or HTML |
 
 ### Links
 
@@ -129,6 +130,16 @@ revs_2024 = wf.get_page_revisions_from_date(
     stop="2025-01-01",
 )
 print(len(revs_2024))
+```
+
+### Changes between revisions
+
+```python
+# What the latest revision changed
+latest = wf.get_all_page_revisions("Ada Lovelace").iloc[-1]
+diff = wf.get_revision_diff(latest["parentid"], latest["revid"])
+print(diff["removed"])
+print(diff["added"])
 ```
 
 ### Content and links

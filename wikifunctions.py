@@ -909,6 +909,60 @@ def get_revision_content(revid, endpoint="en.wikipedia.org/w/api.php", parsed_te
     return parse_to_text(revision_html, is_json=False, parse_text=parsed_text)
 
 
+def get_revision_diff(
+    from_revid, to_revid, endpoint="en.wikipedia.org/w/api.php", parsed_text=1
+):
+    """Get the changes in wikitext between two revisions.
+
+    Parameters
+    ----------
+    from_revid : int or str
+        Revision ID to compare from. Use the `parentid` of a revision to get the
+        changes made in that revision.
+    to_revid : int or str
+        Revision ID to compare to.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    parsed_text : bool or int, default 1
+        Whether to return the changed lines instead of the API's HTML table rows.
+
+    Returns
+    -------
+    dict of {str: list of str} or str
+        Wikitext lines that were `removed` and `added`, or HTML. A line that was
+        edited appears in both lists, and blank lines are omitted.
+
+    Raises
+    ------
+    RuntimeError
+        If either revision does not exist or is not public. This includes the
+        `parentid` of 0 given to the first revision of a page.
+    """
+    json_response = _get_json(
+        f"https://{endpoint}",
+        params={
+            "action": "compare",
+            "fromrev": from_revid,
+            "torev": to_revid,
+            "prop": "diff",
+            "format": "json",
+            "formatversion": 2,
+        },
+    )
+    diff_html = json_response["compare"]["body"]
+    if not parsed_text:
+        return diff_html
+
+    # The rows are only valid HTML inside a table
+    soup = BeautifulSoup(f"<table>{diff_html}</table>", "lxml")
+    removed = [line.text for line in soup.select("td.diff-deletedline")]
+    added = [line.text for line in soup.select("td.diff-addedline")]
+    return {
+        "removed": [line for line in removed if line.strip()],
+        "added": [line for line in added if line.strip()],
+    }
+
+
 def get_interlanguage_links(
     page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
 ):
