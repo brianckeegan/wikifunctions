@@ -46,6 +46,27 @@ IGNORED_TITLE_PREFIXES = (
 )
 IGNORED_TITLE_SUFFIXES = ("(identifier)", "(page does not exist)")
 
+# Revision fields requested from the API, followed by the computed fields
+REVISION_COLUMNS = [
+    "revid",
+    "parentid",
+    "user",
+    "userid",
+    "anon",
+    "temp",
+    "timestamp",
+    "minor",
+    "size",
+    "sha1",
+    "comment",
+    "tags",
+    "page",
+    "date",
+    "lag",
+    "age",
+    "diff",
+]
+
 
 def _get_json(*args, **kwargs):
     """Execute an HTTP GET request and return the parsed JSON.
@@ -209,7 +230,7 @@ def _add_common_fields(df):
         # User IDs are missing when a username has been hidden
         df["userid"] = df["userid"].fillna(0).astype(int).astype(str)
     if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
         df["date"] = df["timestamp"].dt.date
 
 
@@ -239,7 +260,7 @@ def _get_revisions(page_title, endpoint, redirects, **params):
         redirects=redirects,
         titles=page_title,
         prop="revisions",
-        rvprop="ids|userid|comment|timestamp|user|size|sha1",
+        rvprop="ids|flags|timestamp|user|userid|size|sha1|comment|tags",
         rvlimit=500,
         rvdir="newer",
         **params,
@@ -247,14 +268,16 @@ def _get_revisions(page_title, endpoint, redirects, **params):
         revision_list += response_to_revisions(json_response)
         final_title = json_response["query"]["pages"][0].get("title", page_title)
 
-    df = pd.DataFrame(revision_list)
+    # Use the same columns for every page, even if the API omits some of them
+    df = pd.DataFrame(revision_list).reindex(columns=REVISION_COLUMNS)
+    for flag in ("anon", "temp", "minor"):
+        # The API only returns some flags when they are true
+        df[flag] = df[flag].eq(True)
     df["page"] = final_title
     _add_common_fields(df)
-    if "timestamp" in df.columns:
-        df["lag"] = df["timestamp"].diff() / pd.Timedelta(1, "s")
-        df["age"] = (df["timestamp"] - df["timestamp"].min()) / pd.Timedelta(1, "D")
-    if "size" in df.columns:
-        df["diff"] = df["size"].diff()
+    df["lag"] = df["timestamp"].diff() / pd.Timedelta(1, "s")
+    df["age"] = (df["timestamp"] - df["timestamp"].min()) / pd.Timedelta(1, "D")
+    df["diff"] = df["size"].diff()
 
     return df
 
@@ -334,7 +357,11 @@ def response_to_revisions(json_response):
 
 
 def get_all_page_revisions(
-    page_title, endpoint="en.wikipedia.org/w/api.php", redirects=1
+    page_title,
+    endpoint="en.wikipedia.org/w/api.php",
+    redirects=1,
+    user=None,
+    excludeuser=None,
 ):
     """Get the full revision history of a page.
 
@@ -346,21 +373,33 @@ def get_all_page_revisions(
         MediaWiki `api.php` endpoint host/path.
     redirects : bool or int, default 1
         Whether to resolve redirects.
+    user : str, optional
+        Only include revisions by this user.
+    excludeuser : str, optional
+        Exclude revisions by this user. Cannot be combined with `user`.
 
     Returns
     -------
     pandas.DataFrame
-        One row per revision in chronological order. The computed fields are
-        `page` (resolved title), `date`, `lag` (seconds since the previous
-        revision), `age` (days since the first revision), and `diff` (change in
-        bytes from the previous revision). A page without revisions returns an
-        empty DataFrame.
+        One row per revision in chronological order, always with the columns in
+        `REVISION_COLUMNS`. The computed fields are `page` (resolved title),
+        `date`, `lag` (seconds since the previous revision), `age` (days since
+        the first revision), and `diff` (change in bytes from the previous
+        revision). `anon` and `temp` identify IP and temporary accounts.
+        Information hidden from public view is missing.
 
     See Also
     --------
     get_page_revisions_from_date : Get revisions between two dates.
+
+    Notes
+    -----
+    `lag`, `age`, and `diff` are relative to the revisions returned, so filtering
+    by user changes their values.
     """
-    return _get_revisions(page_title, endpoint, redirects)
+    return _get_revisions(
+        page_title, endpoint, redirects, rvuser=user, rvexcludeuser=excludeuser
+    )
 
 
 def get_page_revisions_from_date(
@@ -369,6 +408,8 @@ def get_page_revisions_from_date(
     redirects=1,
     start="2001-01-01",
     stop="today",
+    user=None,
+    excludeuser=None,
 ):
     """Get the revisions of a page between two dates.
 
@@ -384,12 +425,16 @@ def get_page_revisions_from_date(
         Inclusive start of the window, in UTC.
     stop : str or datetime-like, default "today"
         Inclusive end of the window, in UTC. `"today"` is the current time.
+    user : str, optional
+        Only include revisions by this user.
+    excludeuser : str, optional
+        Exclude revisions by this user. Cannot be combined with `user`.
 
     Returns
     -------
     pandas.DataFrame
-        Same fields as `get_all_page_revisions`, except that `lag`, `age`, and
-        `diff` are relative to the revisions inside the window.
+        Same columns as `get_all_page_revisions`. `lag`, `age`, and `diff` are
+        relative to the revisions returned.
 
     Notes
     -----
@@ -402,6 +447,8 @@ def get_page_revisions_from_date(
         redirects,
         rvstart=_format_date(start),
         rvend=_format_date(stop),
+        rvuser=user,
+        rvexcludeuser=excludeuser,
     )
 
 

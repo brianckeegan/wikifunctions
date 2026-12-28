@@ -103,6 +103,7 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 ## Usage notes
 
 - **Endpoints:** Most functions use the `api.php` path, such as `fr.wikipedia.org/w/api.php`. `get_pageviews` uses only the project domain, such as `fr.wikipedia.org`.
+- **Revisions:** Both revision functions always return the same columns, listed in `REVISION_COLUMNS`. `lag`, `age`, and `diff` are relative to the revisions returned, so filtering by date or user changes them.
 - **Dates:** Dates are in UTC. For revisions and contributions, a date without a time means midnight, so use `stop="2025-01-01"` to include all of 2024. For pageviews, the `stop` date is included.
 - **Links and text:** `get_page_outlinks`, `get_page_content`, and their revision equivalents skip end-of-article sections like "See also" and "References". Outlinks also skip tables such as infoboxes. These filters use English section and namespace names, so they are less effective on other language editions.
 - **Categories:** `Category:` is added to category titles when missing and works on every language edition. If your title already has a localized prefix like `Catégorie:`, use `prepend=False`.
@@ -126,6 +127,13 @@ revs_2024 = wf.get_page_revisions_from_date(
     stop="2025-01-01",
 )
 print(len(revs_2024))
+
+# Only revisions by one user
+print(len(wf.get_all_page_revisions("Ada Lovelace", user="Kaldari")))
+
+# Edits tagged as reverted
+reverted = revs["tags"].apply(lambda tags: "mw-reverted" in tags)
+print(revs[reverted].tail())
 ```
 
 ### Content and links
