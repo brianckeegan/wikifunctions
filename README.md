@@ -49,6 +49,12 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 | `get_all_page_revisions` | Page title | DataFrame of the full revision history |
 | `get_page_revisions_from_date` | Page title | DataFrame of revisions between two dates |
 
+### Page metadata
+
+| Function | Input | Returns |
+| --- | --- | --- |
+| `get_page_info` | List of page titles | DataFrame of IDs, sizes, protection, and Wikidata items |
+
 ### Content
 
 | Function | Input | Returns |
@@ -204,6 +210,13 @@ fr_outlinks = wf.get_page_outlinks(
     endpoint="fr.wikipedia.org/w/api.php",
 )
 print(fr_outlinks[:10])
+```
+
+### Page metadata
+
+```python
+info = wf.get_page_info(["Ada Lovelace", "Charles Babbage", "UK"])
+print(info[["title", "page", "length", "wikibase_item"]])
 ```
 
 ### Pageviews across redirects
