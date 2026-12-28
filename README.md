@@ -67,6 +67,8 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 | --- | --- | --- |
 | `get_page_outlinks` | Page title | List of linked page titles |
 | `get_revision_outlinks` | Revision ID | List of linked page titles |
+| `get_page_all_links` | Page title | List of every linked page title, including from templates |
+| `get_page_backlinks` | Page title | List of pages that link to the page |
 | `get_page_externallinks` | Page title | List of external URLs |
 | `get_revision_externallinks` | Revision ID | List of external URLs |
 | `get_interlanguage_links` | Page title | Dictionary of language codes to page titles |
@@ -115,7 +117,7 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 - **Endpoints:** Most functions use the `api.php` path, such as `fr.wikipedia.org/w/api.php`. `get_pageviews` uses only the project domain, such as `fr.wikipedia.org`.
 - **Revisions:** Both revision functions always return the same columns, listed in `REVISION_COLUMNS`. `lag`, `age`, and `diff` are relative to the revisions returned, so filtering by date or user changes them.
 - **Dates:** Dates are in UTC. For revisions and contributions, a date without a time means midnight, so use `stop="2025-01-01"` to include all of 2024. For pageviews, the `stop` date is included.
-- **Links and text:** `get_page_outlinks`, `get_page_content`, and their revision equivalents skip end-of-article sections like "See also" and "References". Outlinks also skip tables such as infoboxes. These filters use English section and namespace names, so they are less effective on other language editions.
+- **Links and text:** `get_page_outlinks`, `get_page_content`, and their revision equivalents skip end-of-article sections like "See also" and "References". Outlinks also skip tables such as infoboxes. These filters use English section and namespace names, so they are less effective on other language editions. `get_page_all_links` applies no filters.
 - **Categories:** `Category:` is added to category titles when missing and works on every language edition. If your title already has a localized prefix like `Catégorie:`, use `prepend=False`.
 - **Errors:** Requests that are rate limited (429) or made while the service is unavailable (503) are retried after the wait the server asks for, up to 60 seconds each time. Other failed requests, and those that run out of retries, raise `requests.HTTPError`. Errors reported by the MediaWiki API, such as parsing a page that does not exist, raise `RuntimeError`.
 
@@ -179,6 +181,16 @@ print(len(outlinks), len(externals))
 revid = 1000000000
 rev_text = wf.get_revision_content(revid)
 rev_outlinks = wf.get_revision_outlinks(revid)
+```
+
+### Backlinks
+
+```python
+backlinks = wf.get_page_backlinks("Analytical engine")
+all_links = wf.get_page_all_links("Analytical engine")
+
+# Pages that link to each other
+print(sorted(set(backlinks) & set(all_links)))
 ```
 
 ### Other language editions
