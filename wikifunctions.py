@@ -1134,3 +1134,71 @@ def get_user_contributions(
     df = pd.DataFrame(contributions)
     _add_common_fields(df)
     return df
+
+
+def get_log_events(
+    title=None,
+    user=None,
+    event_type=None,
+    endpoint="en.wikipedia.org/w/api.php",
+    start="2001-01-01",
+    stop="today",
+):
+    """Get log events, such as protections, moves, and blocks, between two dates.
+
+    Parameters
+    ----------
+    title : str, optional
+        Title of the page affected by the events. Use a title such as
+        `User:Example` for events that affected a user, such as blocks.
+    user : str, optional
+        Username of the account that performed the events.
+    event_type : str, optional
+        Type of event, for example `protect`, `delete`, `move`, `block`, or
+        `rights`. All types are included by default.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    start : str or datetime-like, default "2001-01-01"
+        Inclusive start of the window, in UTC.
+    stop : str or datetime-like, default "today"
+        Inclusive end of the window, in UTC. `"today"` is the current time.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per event in chronological order, with a computed `date` field.
+        `params` contains a dictionary of details that depend on the event type.
+        An empty DataFrame is returned when there are no events.
+
+    Raises
+    ------
+    ValueError
+        If neither `title` nor `user` is given.
+
+    Notes
+    -----
+    Events are recorded under the title a page had at the time. A date without a
+    time means midnight, so `stop="2024-12-31"` excludes events during December
+    31. Use `stop="2025-01-01"` to include them.
+    """
+    if title is None and user is None:
+        raise ValueError("Provide a title, a user, or both.")
+
+    events = []
+    for json_response in _query(
+        endpoint,
+        list="logevents",
+        letitle=title,
+        leuser=user,
+        letype=event_type,
+        leprop="ids|title|type|user|userid|timestamp|comment|details|tags",
+        lestart=_format_date(start),
+        leend=_format_date(stop),
+        ledir="newer",
+        lelimit=500,
+    ):
+        events += json_response.get("query", {}).get("logevents", [])
+
+    df = pd.DataFrame(events)
+    _add_common_fields(df)
+    return df
