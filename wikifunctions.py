@@ -121,15 +121,21 @@ def _query(endpoint, redirects=False, **params):
         continuation = json_response.get("continue")
 
 
-def _query_titles(page_list, endpoint):
-    """Resolve page titles in batches of 50, the API limit for most users.
+def _query_titles(page_list, endpoint, prop="info", **params):
+    """Query page titles in batches of 50, the API limit for most users.
+
+    Redirects are resolved.
 
     Parameters
     ----------
     page_list : list of str
-        Page titles to resolve.
+        Page titles to query.
     endpoint : str
         MediaWiki `api.php` endpoint host/path.
+    prop : str, default "info"
+        Properties to retrieve for each page.
+    **params
+        Additional API parameters.
 
     Yields
     ------
@@ -139,9 +145,35 @@ def _query_titles(page_list, endpoint):
     """
     for chunk in chunks(page_list, 50):
         for json_response in _query(
-            endpoint, redirects=True, prop="info", titles="|".join(chunk)
+            endpoint, redirects=True, prop=prop, titles="|".join(chunk), **params
         ):
             yield json_response.get("query", {})
+
+
+def _resolve_title(title, normalized, redirects):
+    """Follow title normalization and redirects to a final title.
+
+    Parameters
+    ----------
+    title : str
+        Page title as given in a request.
+    normalized : dict of {str: str}
+        Given titles mapped to normalized titles.
+    redirects : dict of {str: str}
+        Normalized titles of redirects mapped to their targets.
+
+    Returns
+    -------
+    str
+        Final page title.
+    """
+    title = normalized.get(title, title)
+    # Redirects can point to each other
+    visited = set()
+    while title in redirects and title not in visited:
+        visited.add(title)
+        title = redirects[title]
+    return title
 
 
 def _parse(endpoint, prop, redirects=False, **params):
@@ -536,15 +568,77 @@ def get_page_redirects(page_list, endpoint="en.wikipedia.org/w/api.php"):
 
     page_redirects = {}
     for page in page_list:
-        # Redirects are keyed by normalized title and can point to each other
-        title = normalized.get(page, page)
-        target = page
-        visited = set()
-        while title in redirects and title not in visited:
-            visited.add(title)
-            title = target = redirects[title]
-        page_redirects[page] = target
+        is_redirect = normalized.get(page, page) in redirects
+        page_redirects[page] = (
+            _resolve_title(page, normalized, redirects) if is_redirect else page
+        )
     return page_redirects
+
+
+def get_page_info(page_list, endpoint="en.wikipedia.org/w/api.php"):
+    """Get metadata about a list of pages, including their Wikidata items.
+
+    Parameters
+    ----------
+    page_list : list of str
+        Page titles. Redirects are resolved.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row for each title in `page_list`, in the same order. The columns are
+        `title` (as given), `page` (resolved title), `missing`, `pageid`, `ns`,
+        `length` (in bytes), `lastrevid`, `touched`, `fullurl`, `protection`
+        (list of dictionaries), `wikibase_item` (Wikidata ID), and
+        `disambiguation`.
+    """
+    normalized = {}
+    redirects = {}
+    pages = {}
+    for query in _query_titles(
+        page_list,
+        endpoint,
+        prop="info|pageprops",
+        inprop="protection|url",
+        ppprop="wikibase_item|disambiguation",
+    ):
+        normalized.update({n["from"]: n["to"] for n in query.get("normalized", [])})
+        redirects.update({r["from"]: r["to"] for r in query.get("redirects", [])})
+        for page in query.get("pages", []):
+            # A page's properties can be split across several responses
+            pages.setdefault(page["title"], {}).update(page)
+
+    rows = []
+    for title in page_list:
+        final_title = _resolve_title(title, normalized, redirects)
+        page = pages.get(final_title, {})
+        properties = page.get("pageprops", {})
+        rows.append(
+            {
+                "title": title,
+                "page": final_title,
+                "missing": "pageid" not in page,
+                "pageid": page.get("pageid"),
+                "ns": page.get("ns"),
+                "length": page.get("length"),
+                "lastrevid": page.get("lastrevid"),
+                "touched": page.get("touched"),
+                "fullurl": page.get("fullurl"),
+                "protection": page.get("protection", []),
+                "wikibase_item": properties.get("wikibase_item"),
+                "disambiguation": "disambiguation" in properties,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    if rows:
+        # Nullable integers allow for missing pages
+        integers = ["pageid", "ns", "length", "lastrevid"]
+        df[integers] = df[integers].astype("Int64")
+        df["touched"] = pd.to_datetime(df["touched"], utc=True)
+    return df
 
 
 def get_page_raw_content(
