@@ -424,6 +424,53 @@ def chunks(l, n=50):
         yield l[i : i + n]
 
 
+def search_pages(query, endpoint="en.wikipedia.org/w/api.php", namespace=0, limit=500):
+    """Search for pages by title and text.
+
+    Parameters
+    ----------
+    query : str
+        Search query. Wikimedia projects also support operators such as
+        `intitle:` and `incategory:`.
+    endpoint : str, default "en.wikipedia.org/w/api.php"
+        MediaWiki `api.php` endpoint host/path.
+    namespace : int or str, default 0
+        Namespace of the pages to include.
+    limit : int, default 500
+        Maximum number of results, which can be slightly fewer after duplicates
+        are removed. Wikimedia projects return at most 10,000.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per page in order of relevance, with the columns `title`,
+        `pageid`, `ns`, `size` (in bytes), `wordcount`, `timestamp` (of the
+        latest revision), and `snippet` (plain text of the matching passage).
+    """
+    results = []
+    for json_response in _query(
+        endpoint,
+        list="search",
+        srsearch=query,
+        srnamespace=namespace,
+        srprop="size|wordcount|timestamp|snippet",
+        srlimit=min(limit, 500),
+    ):
+        results += json_response.get("query", {}).get("search", [])
+        if len(results) >= limit:
+            break
+
+    columns = ["title", "pageid", "ns", "size", "wordcount", "timestamp", "snippet"]
+    df = pd.DataFrame(results[:limit], columns=columns)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    # Snippets contain HTML that highlights the matching words
+    df["snippet"] = [
+        BeautifulSoup(f"<p>{snippet}</p>", "lxml").text for snippet in df["snippet"]
+    ]
+    # Rankings can shift between requests, which repeats some pages
+    return df.drop_duplicates("pageid", ignore_index=True)
+
+
 def get_redirects_linking_here(
     page_title, endpoint="en.wikipedia.org/w/api.php", namespace=0
 ):

@@ -35,6 +35,12 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 
 ## Functions
 
+### Search
+
+| Function | Input | Returns |
+| --- | --- | --- |
+| `search_pages` | Search query | DataFrame of matching pages |
+
 ### Revisions
 
 | Function | Input | Returns |
@@ -109,6 +115,13 @@ export WIKIFUNCTIONS_USER_AGENT="my-tool/1.0 (https://example.org/contact)"
 - **Errors:** Failed requests raise `requests.HTTPError`, including a 429 status when you make requests too quickly. Errors reported by the MediaWiki API, such as parsing a page that does not exist, raise `RuntimeError`.
 
 ## Examples
+
+### Search
+
+```python
+results = wf.search_pages("analytical engine", limit=20)
+print(results[["title", "wordcount", "snippet"]])
+```
 
 ### Revision history
 
